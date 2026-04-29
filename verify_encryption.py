@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-PDF加密验证工具 v2.0
+PDF加密验证工具 v2.1
 
 功能:
 - 验证PDF加密状态
-- 测试密码正确性
+- 测试密码正确性（同时显示用户和拥有者两种匹配状态）
 - 显示详细权限设置
 - 支持手动指定密码
 - 支持密码列表尝试
 - 支持递归扫描目录
+- 详细错误信息（文件损坏、格式不对等）
 """
 
 import argparse
@@ -21,9 +22,15 @@ from typing import Optional, List, Dict, Any, Tuple
 import pikepdf
 
 
-def get_pdf_info(pdf_path: Path) -> Dict[str, Any]:
+def analyze_pdf_file(pdf_path: Path) -> Tuple[Dict[str, Any], Optional[str]]:
     """
-    获取PDF基本信息（不打开加密内容）
+    详细分析PDF文件，检查格式和可能的问题
+    
+    Args:
+        pdf_path: PDF文件路径
+    
+    Returns:
+        (文件信息dict, 错误信息或None)
     """
     info = {
         'path': pdf_path,
@@ -31,37 +38,96 @@ def get_pdf_info(pdf_path: Path) -> Dict[str, Any]:
         'size_bytes': 0,
         'size_mb': 0.0,
         'modified': None,
+        'exists': False,
+        'is_file': False,
+        'can_read': False,
+        'has_pdf_header': False,
+        'pdf_version': None,
         'is_encrypted': False,
         'requires_password': False,
     }
     
-    if pdf_path.exists():
-        stat = pdf_path.stat()
-        info['size_bytes'] = stat.st_size
-        info['size_mb'] = stat.st_size / (1024 * 1024)
-        info['modified'] = datetime.fromtimestamp(stat.st_mtime)
-        
-        try:
-            with pikepdf.open(pdf_path) as pdf:
-                info['is_encrypted'] = False
-                info['requires_password'] = False
-                info['can_open_no_password'] = True
-        except pikepdf.PasswordError:
-            info['is_encrypted'] = True
-            info['requires_password'] = True
-            info['can_open_no_password'] = False
-        except Exception as e:
-            info['error'] = str(e)
+    if not pdf_path.exists():
+        return info, f"文件不存在: {pdf_path}"
     
-    return info
+    info['exists'] = True
+    
+    if not pdf_path.is_file():
+        return info, f"不是文件（可能是目录）: {pdf_path}"
+    
+    info['is_file'] = True
+    
+    stat = pdf_path.stat()
+    info['size_bytes'] = stat.st_size
+    info['size_mb'] = stat.st_size / (1024 * 1024)
+    info['modified'] = datetime.fromtimestamp(stat.st_mtime)
+    
+    if info['size_bytes'] == 0:
+        return info, "文件为空（0字节）"
+    
+    try:
+        with open(pdf_path, 'rb') as f:
+            header = f.read(10)
+            info['can_read'] = True
+            
+            if not header.startswith(b'%PDF-'):
+                info['has_pdf_header'] = False
+                return info, f"文件格式不正确（缺少PDF头部标识 %PDF-），实际头部: {header[:20]}"
+            
+            info['has_pdf_header'] = True
+            
+            if len(header) >= 8:
+                try:
+                    version_bytes = header[5:8]
+                    info['pdf_version'] = version_bytes.decode('ascii', errors='replace')
+                except Exception:
+                    info['pdf_version'] = '未知'
+                    
+    except PermissionError as e:
+        return info, f"权限不足，无法读取文件: {str(e)}"
+    except IOError as e:
+        return info, f"文件读取错误: {str(e)}"
+    except Exception as e:
+        return info, f"文件检查时发生未知错误: {str(e)}"
+    
+    try:
+        with pikepdf.open(pdf_path) as pdf:
+            info['is_encrypted'] = False
+            info['requires_password'] = False
+            info['can_open_no_password'] = True
+            return info, None
+    except pikepdf.PasswordError:
+        info['is_encrypted'] = True
+        info['requires_password'] = True
+        info['can_open_no_password'] = False
+        return info, None
+    except pikepdf.PdfError as e:
+        error_str = str(e).lower()
+        if 'corrupt' in error_str or 'damaged' in error_str:
+            return info, f"PDF文件损坏: {str(e)}"
+        elif 'unsupported' in error_str:
+            return info, f"不支持的PDF格式: {str(e)}"
+        elif 'encryption' in error_str:
+            return info, f"加密相关错误: {str(e)}"
+        else:
+            return info, f"PDF处理错误: {str(e)}"
+    except Exception as e:
+        return info, f"打开PDF时发生未知错误 ({type(e).__name__}): {str(e)}"
 
 
-def try_password(pdf_path: Path, password: str) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+def try_password_with_details(
+    pdf_path: Path, 
+    password: str
+) -> Tuple[bool, bool, bool, Optional[Dict[str, Any]], Optional[str]]:
     """
-    尝试用指定密码打开PDF
+    尝试用指定密码打开PDF，返回详细信息
+    
+    Args:
+        pdf_path: PDF文件路径
+        password: 要尝试的密码
     
     Returns:
-        (是否成功, 密码类型: 'user'/'owner'/None, 权限信息dict)
+        (是否成功, 是否匹配用户密码, 是否匹配拥有者密码, 权限信息dict, 错误信息)
     """
     try:
         with pikepdf.open(pdf_path, password=password) as pdf:
@@ -76,17 +142,23 @@ def try_password(pdf_path: Path, password: str) -> Tuple[bool, Optional[str], Op
                 'accessibility': pdf.allow.accessibility,
             }
             
-            if pdf.owner_password_matched:
-                return True, 'owner', permissions
-            elif pdf.user_password_matched:
-                return True, 'user', permissions
-            else:
-                return True, 'unknown', permissions
+            is_user = pdf.user_password_matched
+            is_owner = pdf.owner_password_matched
+            
+            return True, is_user, is_owner, permissions, None
                 
     except pikepdf.PasswordError:
-        return False, None, None
+        return False, False, False, None, "密码错误"
+    except pikepdf.PdfError as e:
+        error_str = str(e).lower()
+        if 'corrupt' in error_str or 'damaged' in error_str:
+            return False, False, False, None, f"PDF文件损坏: {str(e)}"
+        elif 'unsupported' in error_str:
+            return False, False, False, None, f"不支持的PDF格式: {str(e)}"
+        else:
+            return False, False, False, None, f"PDF处理错误: {str(e)}"
     except Exception as e:
-        return False, None, {'error': str(e)}
+        return False, False, False, None, f"未知错误 ({type(e).__name__}): {str(e)}"
 
 
 def format_permissions(perms: Dict[str, bool]) -> str:
@@ -146,7 +218,7 @@ def find_pdfs(paths: List[str], recursive: bool = False) -> List[Path]:
 
 def main():
     parser = argparse.ArgumentParser(
-        description='PDF加密验证工具 v2.0 - 验证PDF加密状态和权限设置',
+        description='PDF加密验证工具 v2.1 - 验证PDF加密状态和权限设置',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''
 示例:
@@ -156,11 +228,11 @@ def main():
   # 指定密码验证
   python verify_encryption.py -i encrypted.pdf -p mypassword
   
-  # 指定多个密码尝试
-  python verify_encryption.py -i encrypted.pdf -p pass1 -p pass2 -p pass3
+  # 同时指定用户密码和拥有者密码
+  python verify_encryption.py -i encrypted.pdf -p user_pass -p owner_pass
   
   # 验证目录中的所有PDF
-  python verify_encryption.py -i ./encrypted -p contract2026
+  python verify_encryption.py -i ./encrypted -p contract2026 -p admin@2026
   
   # 递归扫描子目录
   python verify_encryption.py -i ./docs -r -p mypassword
@@ -174,6 +246,10 @@ def main():
                         help='输入PDF文件/目录路径（可多个，支持通配符）')
     parser.add_argument('-p', '--password', action='append', default=[],
                         help='尝试的密码（可多次使用，按顺序尝试）')
+    parser.add_argument('--user-password', type=str, default=None,
+                        help='指定用户密码（单独测试用户密码）')
+    parser.add_argument('--owner-password', type=str, default=None,
+                        help='指定拥有者密码（单独测试拥有者密码）')
     parser.add_argument('-r', '--recursive', action='store_true', default=False,
                         help='递归扫描子目录')
     parser.add_argument('--show-all', action='store_true', default=False,
@@ -182,6 +258,8 @@ def main():
                         help='简要输出模式')
     parser.add_argument('--no-perms', action='store_true', default=False,
                         help='不显示详细权限信息')
+    parser.add_argument('--show-matched', action='store_true', default=False,
+                        help='显示匹配的密码（默认隐藏）')
     
     args = parser.parse_args()
     
@@ -197,16 +275,27 @@ def main():
         'admin@2026',
     ]
     
-    passwords_to_try = args.password if args.password else common_passwords
+    passwords_to_try = []
+    if args.user_password:
+        passwords_to_try.append(args.user_password)
+    if args.owner_password and args.owner_password != args.user_password:
+        passwords_to_try.append(args.owner_password)
+    if args.password:
+        for p in args.password:
+            if p not in passwords_to_try:
+                passwords_to_try.append(p)
+    
+    if not passwords_to_try:
+        passwords_to_try = common_passwords
     
     print(f"\n{'='*70}")
-    print("PDF加密验证工具 v2.0")
+    print("PDF加密验证工具 v2.1")
     print(f"{'='*70}")
     print(f"开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"")
     
-    if args.password:
-        print(f"指定密码: {len(args.password)} 个")
+    if args.password or args.user_password or args.owner_password:
+        print(f"指定密码: {len(passwords_to_try)} 个")
     else:
         print(f"使用常用密码列表: {len(common_passwords)} 个")
     print(f"")
@@ -228,6 +317,9 @@ def main():
         'password_verified': 0,
         'password_failed': 0,
         'errors': 0,
+        'user_password_matched': 0,
+        'owner_password_matched': 0,
+        'both_matched': 0,
     }
     
     for idx, pdf_path in enumerate(pdf_files, 1):
@@ -237,16 +329,27 @@ def main():
         if not args.brief:
             print(f"    路径: {pdf_path}")
         
-        info = get_pdf_info(pdf_path)
+        info, error = analyze_pdf_file(pdf_path)
         
-        if 'error' in info:
-            print(f"    ❌ 无法读取: {info['error']}")
+        if error:
+            print(f"    ❌ 错误: {error}")
+            if not args.brief:
+                if info['exists']:
+                    print(f"    文件信息:")
+                    print(f"      - 存在: {'是' if info['exists'] else '否'}")
+                    print(f"      - 是文件: {'是' if info['is_file'] else '否'}")
+                    print(f"      - 可读取: {'是' if info['can_read'] else '否'}")
+                    print(f"      - 有PDF头部: {'是' if info['has_pdf_header'] else '否'}")
+                    print(f"      - PDF版本: {info.get('pdf_version', '未知')}")
+                    print(f"      - 大小: {info.get('size_bytes', 0)} 字节")
             stats['errors'] += 1
             continue
         
         if not args.brief:
             print(f"    大小: {info['size_mb']:.2f} MB ({info['size_bytes']} 字节)")
             print(f"    修改时间: {info['modified'].strftime('%Y-%m-%d %H:%M:%S')}")
+            if info['pdf_version']:
+                print(f"    PDF版本: {info['pdf_version']}")
         
         if info['requires_password']:
             print(f"    🔒 状态: 已加密（需要密码）")
@@ -260,42 +363,73 @@ def main():
             found_owner = False
             user_perms = None
             owner_perms = None
+            matched_user_password = None
+            matched_owner_password = None
             
             for pwd_idx, password in enumerate(passwords_to_try, 1):
-                success, pwd_type, perms = try_password(pdf_path, password)
+                success, is_user, is_owner, perms, err = try_password_with_details(pdf_path, password)
                 
                 if success:
-                    if pwd_type == 'user':
+                    if is_user and not found_user:
                         found_user = True
                         user_perms = perms
+                        matched_user_password = password
                         if not args.brief:
-                            print(f"    ✅ 用户密码匹配: {'*' * len(password)}")
-                    elif pwd_type == 'owner':
+                            if args.show_matched:
+                                print(f"    ✅ 用户密码匹配: {password}")
+                            else:
+                                print(f"    ✅ 用户密码匹配: {'*' * len(password)}")
+                    
+                    if is_owner and not found_owner:
                         found_owner = True
                         owner_perms = perms
+                        matched_owner_password = password
                         if not args.brief:
-                            print(f"    ✅ 拥有者密码匹配: {'*' * len(password)}")
+                            if args.show_matched:
+                                print(f"    ✅ 拥有者密码匹配: {password}")
+                            else:
+                                print(f"    ✅ 拥有者密码匹配: {'*' * len(password)}")
                     
                     if found_user and found_owner:
                         break
+                elif err and err != "密码错误":
+                    if not args.brief:
+                        print(f"    ⚠️  尝试密码时出错: {err}")
+            
+            print(f"")
+            print(f"    📊 密码匹配状态:")
+            print(f"      - 用户密码: {'✅ 已匹配' if found_user else '❌ 未匹配'}")
+            print(f"      - 拥有者密码: {'✅ 已匹配' if found_owner else '❌ 未匹配'}")
+            
+            if found_user:
+                stats['user_password_matched'] += 1
+            if found_owner:
+                stats['owner_password_matched'] += 1
+            if found_user and found_owner:
+                stats['both_matched'] += 1
             
             if found_user or found_owner:
                 stats['password_verified'] += 1
                 
                 if not args.no_perms:
-                    if user_perms:
+                    if found_user and user_perms:
                         print(f"")
                         print(f"    [用户密码权限]")
                         print(format_permissions(user_perms))
                     
-                    if owner_perms and owner_perms != user_perms:
-                        print(f"")
-                        print(f"    [拥有者密码权限]")
-                        print(format_permissions(owner_perms))
+                    if found_owner and owner_perms:
+                        if user_perms != owner_perms or not found_user:
+                            print(f"")
+                            print(f"    [拥有者密码权限]")
+                            print(format_permissions(owner_perms))
+                        elif found_user and found_owner and user_perms == owner_perms:
+                            print(f"")
+                            print(f"    ℹ️  用户密码和拥有者密码的权限设置相同")
             else:
                 stats['password_failed'] += 1
+                print(f"")
                 print(f"    ❌ 密码验证失败（尝试了 {len(passwords_to_try)} 个密码）")
-                if args.password:
+                if args.password or args.user_password or args.owner_password:
                     print(f"       提示: 请检查指定的密码是否正确")
                 else:
                     print(f"       提示: 使用 -p 参数指定正确的密码")
@@ -336,9 +470,12 @@ def main():
     print(f"已加密: {stats['encrypted']} 个")
     print(f"未加密: {stats['unencrypted']} 个")
     print(f"")
-    print(f"密码验证:")
-    print(f"  成功: {stats['password_verified']} 个")
-    print(f"  失败: {stats['password_failed']} 个")
+    print(f"密码验证详情:")
+    print(f"  成功验证: {stats['password_verified']} 个")
+    print(f"    - 用户密码匹配: {stats['user_password_matched']} 个")
+    print(f"    - 拥有者密码匹配: {stats['owner_password_matched']} 个")
+    print(f"    - 两者都匹配: {stats['both_matched']} 个")
+    print(f"  验证失败: {stats['password_failed']} 个")
     print(f"  错误: {stats['errors']} 个")
     
     print(f"\n{'='*70}")
